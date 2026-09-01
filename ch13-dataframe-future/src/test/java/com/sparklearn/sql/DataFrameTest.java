@@ -1,10 +1,17 @@
 package com.sparklearn.sql;
 
+import com.sparklearn.core.Dependency;
+import com.sparklearn.core.Partition;
 import com.sparklearn.core.SparkContext;
+import com.sparklearn.core.rdd.RDD;
+import com.sparklearn.sql.catalyst.expressions.Expression;
 import com.sparklearn.sql.catalyst.plans.logical.Scan;
+import com.sparklearn.sql.sources.SupportsPushdownFilters;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -38,6 +45,27 @@ final class DataFrameTest {
             assertEquals(List.of("name", "salary"), scan.requiredColumns());
             assertEquals(1, scan.pushedFilters().size());
             assertTrue(scan.detailString().contains("salary > 50000"));
+        }
+    }
+
+    @Test
+    void pushedFiltersAreHandedToDataSourcesThatSupportPushdown() {
+        try (SparkContext spark = new SparkContext(2)) {
+            RecordingPushdownRDD recording = new RecordingPushdownRDD(spark, employeeRows());
+            DataFrame result = new SQLContext(spark)
+                    .createDataFrame(recording, employeesSchema())
+                    .where(col("salary").gt(50_000));
+
+            // 走真实 collect()（whole-stage codegen）路径：ScanExec 在构造时就把
+            // 下推谓词交给了实现 SupportsPushdownFilters 的数据源 RDD。
+            List<Row> rows = result.collect();
+
+            // 行级残差过滤仍在 ScanExec 完成，结果正确
+            assertEquals(List.of("Alice", "Cathy", "David", "Frank"),
+                    rows.stream().map(row -> row.get("name")).toList());
+            // 数据源 RDD 确实收到了引擎下推的谓词
+            assertEquals(1, recording.receivedFilters.size());
+            assertTrue(recording.receivedFilters.get(0).sql().contains("salary"));
         }
     }
 
@@ -78,7 +106,7 @@ final class DataFrameTest {
             Scan scan = assertInstanceOf(
                     Scan.class,
                     result.queryExecution().optimized().children().get(0));
-            assertEquals(List.of("name", "salary", "department"), scan.requiredColumns());
+            assertEquals(List.of("name", "salary"), scan.requiredColumns());
             assertEquals(1, scan.pushedFilters().size());
             assertTrue(result.explainString().contains("Project(name, salary)"));
         }
@@ -198,6 +226,44 @@ final class DataFrameTest {
     private static DataFrame employees(SparkContext spark) {
         SQLContext sql = new SQLContext(spark);
         return sql.createDataFrame(employeeRows(), employeesSchema());
+    }
+
+    /**
+     * 实现了 {@link SupportsPushdownFilters} 的源头 RDD：把引擎下推的谓词
+     * 记到 {@code receivedFilters}，供测试断言验证。
+     */
+    private static final class RecordingPushdownRDD extends RDD<Row>
+            implements SupportsPushdownFilters {
+
+        private final List<Row> data;
+        private final List<Partition> partitions;
+        private final List<Expression> receivedFilters = new ArrayList<>();
+
+        RecordingPushdownRDD(SparkContext spark, List<Row> data) {
+            super(spark);
+            this.data = data;
+            this.partitions = List.of(new Partition(0));
+        }
+
+        @Override
+        public void pushFilters(List<Expression> filters) {
+            receivedFilters.addAll(filters);
+        }
+
+        @Override
+        protected List<Partition> getPartitionsInternal() {
+            return partitions;
+        }
+
+        @Override
+        public Iterator<Row> compute(Partition partition) {
+            return data.iterator();
+        }
+
+        @Override
+        protected List<Dependency<?>> getDependenciesInternal() {
+            return List.of();
+        }
     }
 
     private static Schema employeesSchema() {

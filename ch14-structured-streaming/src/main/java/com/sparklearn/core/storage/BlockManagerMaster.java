@@ -13,7 +13,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * Driver 在这里维护 {@code BlockId → 哪些 Executor 有这个块} 的映射。
  *
  * <p>DAGScheduler 在创建 Task 时查询这张表：如果目标分区已经被某个 Executor 缓存，
- * 就把那个 Executor 的地址作为 Task 的 preferredLocation，让 NetworkTaskScheduler
+ * 就把那个 Executor 的地址作为 Task 的 preferredLocation，让 NetworkSchedulerBackend
  * 优先把 Task 派到那里——这就是"缓存感知的数据本地性"。
  *
  * <p>这个类只在 Driver 侧使用，不会被序列化发送到 Executor。

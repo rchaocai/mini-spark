@@ -13,7 +13,7 @@ import java.util.List;
  *
  * <p>{@code preferredLocations} 由 DAGScheduler 在创建 Task 时计算好：它综合了
  * 缓存位置（BlockManagerMaster 中记录的 Executor 地址）和 RDD 自身的偏好位置。
- * NetworkTaskScheduler 根据它选择最优 Executor，实现缓存感知的数据本地性。
+ * NetworkSchedulerBackend 根据它选择最优 Executor，实现缓存感知的数据本地性。
  *
  * @param <T> Task 返回值类型
  */

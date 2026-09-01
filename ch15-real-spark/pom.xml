@@ -10,7 +10,7 @@
   <packaging>jar</packaging>
 
   <name>第 15 章 · 致敬工业级 Spark</name>
-  <description>《手写 mini-Spark》第 15 章代码快照：对照真实 Spark 源码祛魅。</description>
+  <description>《手写 mini-Spark》第 15 章代码快照：对照真实 Spark 源码祛魅。本章直接复用第 14 章的打包产物，只保留一个演示 Main。</description>
 
   <properties>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
@@ -18,19 +18,11 @@
   </properties>
 
   <dependencies>
+    <!-- 复用 ch14 的完整引擎（core / sql / structured streaming 都来自 ch14 打包产物） -->
     <dependency>
-      <groupId>org.codehaus.janino</groupId>
-      <artifactId>janino</artifactId>
-      <version>3.1.12</version>
-    </dependency>
-    <!--
-      ANTLR4 运行时：解析器在编译期由 antlr4-maven-plugin 生成 Java 代码，
-      运行时只需要 antlr4-runtime 提供的 Lexer/Parser 基类。
-    -->
-    <dependency>
-      <groupId>org.antlr</groupId>
-      <artifactId>antlr4-runtime</artifactId>
-      <version>4.13.1</version>
+      <groupId>com.sparklearn</groupId>
+      <artifactId>ch14-structured-streaming</artifactId>
+      <version>0.1-SNAPSHOT</version>
     </dependency>
     <dependency>
       <groupId>org.junit.jupiter</groupId>
@@ -42,27 +34,6 @@
 
   <build>
     <plugins>
-      <!--
-        ANTLR4 Maven 插件：在 generate-sources 阶段把 src/main/antlr4 下的 .g4
-        编译成 Java 词法/语法分析器，输出到 target/generated-sources/antlr4。
-        只生成 Lexer/Parser/Visitor，不生成 Listener（listener=false）。
-      -->
-      <plugin>
-        <groupId>org.antlr</groupId>
-        <artifactId>antlr4-maven-plugin</artifactId>
-        <version>4.13.1</version>
-        <executions>
-          <execution>
-            <goals>
-              <goal>antlr4</goal>
-            </goals>
-            <configuration>
-              <listener>false</listener>
-              <visitor>true</visitor>
-            </configuration>
-          </execution>
-        </executions>
-      </plugin>
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-surefire-plugin</artifactId>

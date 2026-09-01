@@ -10,21 +10,32 @@ import java.util.function.BinaryOperator;
  * <p>它描述写 shuffle 文件所需的信息。DAGScheduler 遇到这条依赖时，
  * 会为父 RDD 的每个分区创建 ShuffleMapTask。
  *
+ * <p>shuffleId 在构造时从 SparkContext 领取，全局唯一，DAGScheduler
+ * 拿它做 shuffle 到 Stage 的映射：同一个 shuffle 永远对应同一个
+ * ShuffleMapStage。Fetch 失败时，DAGScheduler 也靠它找回丢失输出
+ * 所属的 Stage。
+ *
  * @param <K> 键类型
  * @param <V> 值类型
  */
 public final class ShuffleDependency<K, V> implements Dependency<KeyValuePair<K, V>> {
 
+    private final int shuffleId;
     private final RDD<KeyValuePair<K, V>> rdd;
     private final int numReducePartitions;
     private final File shuffleDir;
     private final BinaryOperator<V> reduceFunc;
 
     public ShuffleDependency(
+            int shuffleId,
             RDD<KeyValuePair<K, V>> rdd,
             int numReducePartitions,
             File shuffleDir,
             BinaryOperator<V> reduceFunc) {
+        if (shuffleId < 0) {
+            throw new IllegalArgumentException("shuffleId must not be negative");
+        }
+        this.shuffleId = shuffleId;
         this.rdd = Objects.requireNonNull(rdd, "rdd");
         if (numReducePartitions <= 0) {
             throw new IllegalArgumentException("numReducePartitions must be positive");
@@ -32,6 +43,10 @@ public final class ShuffleDependency<K, V> implements Dependency<KeyValuePair<K,
         this.numReducePartitions = numReducePartitions;
         this.shuffleDir = Objects.requireNonNull(shuffleDir, "shuffleDir");
         this.reduceFunc = Objects.requireNonNull(reduceFunc, "reduceFunc");
+    }
+
+    public int shuffleId() {
+        return shuffleId;
     }
 
     @Override

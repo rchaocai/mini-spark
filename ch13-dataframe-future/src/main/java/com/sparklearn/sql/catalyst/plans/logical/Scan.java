@@ -95,20 +95,14 @@ public record Scan(
     }
 
     public Scan withRequiredColumns(List<String> columns) {
-        LinkedHashSet<String> merged = new LinkedHashSet<>(columns);
-        for (Expression filter : pushedFilters) {
-            merged.addAll(filter.references());
-        }
-        return new Scan(relationName, sourceSchema, rdd, List.copyOf(merged), pushedFilters);
+        return new Scan(relationName, sourceSchema, rdd,
+                List.copyOf(new LinkedHashSet<>(columns)), pushedFilters);
     }
 
     public Scan withPushedFilter(Expression condition) {
         List<Expression> filters = new ArrayList<>(pushedFilters);
         filters.add(condition);
-
-        Set<String> columns = new LinkedHashSet<>(requiredColumns);
-        columns.addAll(condition.references());
-        return new Scan(relationName, sourceSchema, rdd, List.copyOf(columns), filters);
+        return new Scan(relationName, sourceSchema, rdd, requiredColumns, filters);
     }
 
     public Field sourceField(String name) {

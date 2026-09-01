@@ -23,7 +23,7 @@ public final class Main {
                 "hello world hello",
                 "spark world hello",
                 "java spark hello");
-        System.out.println("原始数据: " + lines);
+        System.out.println("文本输入: " + lines);
         System.out.println("期望: hello→4, world→2, spark→2, java→1\n");
 
         int numReducePartitions = 2;
@@ -45,13 +45,13 @@ public final class Main {
             rdd.iterator(partition).forEachRemaining(partData::add);
             System.out.println("分区 " + partition.index() + ": " + partData);
         }
-        System.out.println("—— 同一个 key 已经散到多个分区里了，光看局部结果不够\n");
+        System.out.println("—— 同一个 key 已经分布在多个分区，仅看局部结果不够\n");
 
         System.out.println("=== 3. reduceByKey ===");
         ShuffledRDD<String, Integer> shuffled = rdd.reduceByKey(
                 Integer::sum, numReducePartitions);
         System.out.println("Reduce 分区数: " + numReducePartitions);
-        System.out.println("—— 这里只是构造结果 RDD，还没有真正写文件\n");
+        System.out.println("—— 这里只是构造结果 RDD，还没有实际写文件\n");
 
         System.out.println("=== 4. 并行 collect ===");
         System.out.println("reduceByKey 结果: " + shuffled.collect());
@@ -82,11 +82,11 @@ public final class Main {
         dir.delete();
         try {
             shuffled.collect();
-            System.out.println("（不应该走到这里）");
+            System.out.println("（不应到达此处）");
         } catch (RuntimeException e) {
             String message = e.getCause() != null ? e.getCause().getMessage() : e.getMessage();
             System.out.println("失败: " + message);
-            System.out.println("—— 这说明中间文件不是装饰，它就是这次计算的物理边界。");
+            System.out.println("—— 这说明中间文件不可或缺，它构成了本次计算的物理边界。");
         }
     }
 }

@@ -57,6 +57,7 @@ public final class ShuffledRDD<K, V> extends RDD<KeyValuePair<K, V>> {
             throw new UncheckedIOException(e);
         }
         this.shuffleDependency = new ShuffleDependency<>(
+                parent.sparkContext().newShuffleId(),
                 parent,
                 numReducePartitions,
                 shuffleDir,

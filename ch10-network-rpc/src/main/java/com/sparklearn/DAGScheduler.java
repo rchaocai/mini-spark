@@ -12,36 +12,44 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 /**
  * DAGScheduler：沿 RDD 血缘回溯切分 Stage，并通过事件循环驱动 Stage 的提交、完成与容错。
  *
- * <p>本章在第 9 章事件驱动骨架上，把网络 RPC 调度也整合进来。无论 TaskScheduler
- * 是 LocalTaskScheduler（线程池）还是 NetworkTaskScheduler（Socket Executor），
- * DAGScheduler 都通过同一套 {@link TaskCompletionHandler} 回调驱动。
- *
- * <p>所有失败处理都集中在 {@link #handleTaskFailed(int, int, Throwable)} 里，按异常类型分两条路径：
+ * <p>容错分成两层，分别住在不同的组件里：
  *
  * <ul>
- *   <li><b>普通 Task 异常</b>——重试同一个 Task（最多 {@code maxTaskRetries} 次）。
- *       重试时重新调用 {@code rdd.iterator(partition)}，沿窄依赖血缘重建迭代器链。</li>
- *   <li><b>{@link FetchFailedException}</b>——Reduce 端读不到 Map 输出。
- *       DAGScheduler 定位丢失输出所属的 ShuffleMapStage，只重算对应的 Map 分区；
- *       Map 输出恢复后，只重新提交失败的那个 Reduce Task，不重跑整个 Stage。</li>
+ *   <li><b>Task 层</b>——普通 Task 异常由 TaskScheduler 一侧的 TaskSetManager
+ *       重试，重试耗尽才上报 {@link #handleTaskSetFailed}，整个 Stage 放弃、作业失败。
+ *       DAGScheduler 从不重试单个 Task。</li>
+ *   <li><b>Stage 层</b>——{@link FetchFailedException} 说明 shuffle 中间文件丢了。
+ *       DAGScheduler 从输出记账里删掉丢失的 Map 分区，让父 Stage 只重算缺失的
+ *       分区；同时给失败的 Stage 开一次新尝试（attemptId 递增），新尝试只跑
+ *       还没有结果的分区，旧尝试的迟到 Fetch 失败按尝试号过滤丢弃。</li>
  * </ul>
  *
- * <p>两条路径都只重算最小范围：Task 级失败只重试那个 Task，Fetch 级失败只重算那个 Map 分区。
- * 所有调度状态的读写都发生在事件循环线程里，不需要加锁。
+ * <p>无论 Backend 是本地线程池还是远端 Executor，DAGScheduler 都通过同一套
+ * {@link TaskCompletionHandler} 回调驱动。网络版带回的异常经过序列化，
+ * 对象引用已经失效，但 {@code FetchFailedException} 携带的 shuffleId 是
+ * 稳定标识，凭它就能在 {@code shuffleToMapStage} 缓存里找回来源 Stage。
+ *
+ * <p>所有调度状态的读写都发生在事件循环线程里，不需要加锁。
  */
 public final class DAGScheduler implements TaskCompletionHandler {
 
-    private static final int MAX_FETCH_FAILURE_RECOVERIES = 3;
+    /**
+     * Fetch 失败后延迟重提 Stage 的等待时间：让同一尝试里还在跑的
+     * Task 先把结果（或失败）送达事件队列。
+     */
+    private static final long RESUBMIT_TIMEOUT_MILLIS = 200;
 
     private final TaskScheduler taskScheduler;
-    private final int maxTaskRetries;
     private final boolean verbose;
 
     private final AtomicInteger nextStageId = new AtomicInteger(0);
@@ -50,27 +58,28 @@ public final class DAGScheduler implements TaskCompletionHandler {
     // 事件队列：任何线程都能 put，只有事件循环线程 take
     private final BlockingQueue<DAGSchedulerEvent> eventQueue = new LinkedBlockingQueue<>();
 
+    // 定时投递 ResubmitFailedStages 事件
+    private final ScheduledExecutorService messageScheduler =
+            Executors.newSingleThreadScheduledExecutor(runnable -> {
+                Thread thread = new Thread(runnable, "DAGScheduler-Resubmit");
+                thread.setDaemon(true);
+                return thread;
+            });
+
     // Stage 状态机（用 stageId 索引）
     private final Set<Integer> waiting = new HashSet<>();
     private final Set<Integer> running = new HashSet<>();
+    // 因 Fetch 失败搁置、等待延迟重提的 Stage
     private final Set<Integer> failed = new HashSet<>();
-    private final Set<Integer> completedStages = new HashSet<>();
+    // 彻底放弃的 Stage（重试耗尽或 Fetch 失败超限），不再参与调度
+    private final Set<Integer> aborted = new HashSet<>();
 
     // stageId → Stage 对象
     private final Map<Integer, Stage> idToStage = new HashMap<>();
-    // stageId → 已完成的 Task 数
-    private final Map<Integer, Integer> stageCompletedTasks = new HashMap<>();
+    // shuffleId → ShuffleMapStage，同一个 shuffle 永远对应同一个 Stage
+    private final Map<Integer, Stage> shuffleToMapStage = new HashMap<>();
     // finalStageId → ActiveJob
     private final Map<Integer, ActiveJob> activeJobs = new HashMap<>();
-
-    // Task 重试计数："stageId:partitionIndex" → 已重试次数
-    private final Map<String, Integer> taskRetryCounts = new HashMap<>();
-
-    // Fetch 恢复计数：stageId → 已恢复次数
-    private final Map<Integer, Integer> fetchFailureCounts = new HashMap<>();
-
-    // 待恢复的 Task："mapStageId:mapPartitionIndex" → 等待 Map 输出恢复的 Task 列表
-    private final Map<String, List<TaskToResubmit>> pendingRecoveries = new HashMap<>();
 
     private Thread eventLoopThread;
 
@@ -80,12 +89,11 @@ public final class DAGScheduler implements TaskCompletionHandler {
      * 仅供 Stage 划分测试使用：不启动事件循环，不能 runJob。
      */
     DAGScheduler() {
-        this(null, 0, false);
+        this(null, false);
     }
 
-    public DAGScheduler(TaskScheduler taskScheduler, int maxTaskRetries, boolean verbose) {
+    public DAGScheduler(TaskScheduler taskScheduler, boolean verbose) {
         this.taskScheduler = taskScheduler;
-        this.maxTaskRetries = maxTaskRetries;
         this.verbose = verbose;
     }
 
@@ -104,6 +112,7 @@ public final class DAGScheduler implements TaskCompletionHandler {
      */
     public void stop() {
         putEvent(new DAGSchedulerEvent.StopDAGScheduler());
+        messageScheduler.shutdownNow();
         if (eventLoopThread != null) {
             try {
                 eventLoopThread.join(5000);
@@ -146,16 +155,21 @@ public final class DAGScheduler implements TaskCompletionHandler {
         return waiter.awaitResult();
     }
 
-    // ── TaskCompletionHandler：TaskScheduler 的回调 ─────────────
+    // ── TaskCompletionHandler：TaskSetManager 消化后的回调 ──────
 
     @Override
-    public void taskSucceeded(int stageId, int partitionIndex, Object result) {
-        putEvent(new DAGSchedulerEvent.TaskCompleted(stageId, partitionIndex, result));
+    public void taskSucceeded(int stageId, int stageAttemptId, int partitionIndex, Object result) {
+        putEvent(new DAGSchedulerEvent.TaskCompleted(stageId, stageAttemptId, partitionIndex, result));
     }
 
     @Override
-    public void taskFailed(int stageId, int partitionIndex, Throwable error) {
-        putEvent(new DAGSchedulerEvent.TaskFailed(stageId, partitionIndex, error));
+    public void taskFailed(int stageId, int stageAttemptId, int partitionIndex, Throwable error) {
+        putEvent(new DAGSchedulerEvent.TaskFailed(stageId, stageAttemptId, partitionIndex, error));
+    }
+
+    @Override
+    public void taskSetFailed(int stageId, int stageAttemptId, String reason) {
+        putEvent(new DAGSchedulerEvent.TaskSetFailed(stageId, stageAttemptId, reason));
     }
 
     private void putEvent(DAGSchedulerEvent event) {
@@ -186,15 +200,24 @@ public final class DAGScheduler implements TaskCompletionHandler {
         }
     }
 
+    /**
+     * 处理一个事件。返回 true 表示停止事件循环。
+     */
     private boolean processEvent(DAGSchedulerEvent event) {
         if (event instanceof DAGSchedulerEvent.JobSubmitted e) {
             handleJobSubmitted(e.rdd(), e.partitionFunction(), e.jobId(), e.waiter());
             return false;
         } else if (event instanceof DAGSchedulerEvent.TaskCompleted e) {
-            handleTaskCompleted(e.stageId(), e.partitionIndex(), e.result());
+            handleTaskCompleted(e.stageId(), e.stageAttemptId(), e.partitionIndex(), e.result());
             return false;
         } else if (event instanceof DAGSchedulerEvent.TaskFailed e) {
-            handleTaskFailed(e.stageId(), e.partitionIndex(), e.error());
+            handleTaskFailed(e.stageId(), e.stageAttemptId(), e.partitionIndex(), e.error());
+            return false;
+        } else if (event instanceof DAGSchedulerEvent.TaskSetFailed e) {
+            handleTaskSetFailed(e.stageId(), e.reason());
+            return false;
+        } else if (event instanceof DAGSchedulerEvent.ResubmitFailedStages e) {
+            handleResubmitFailedStages();
             return false;
         } else if (event instanceof DAGSchedulerEvent.StopDAGScheduler e) {
             for (ActiveJob job : activeJobs.values()) {
@@ -209,7 +232,6 @@ public final class DAGScheduler implements TaskCompletionHandler {
 
     // ── 事件处理 ────────────────────────────────────────────────
 
-    @SuppressWarnings("unchecked")
     private void handleJobSubmitted(
             RDD<?> rdd,
             SerializableFunction<Iterator<?>, ?> partitionFunction,
@@ -227,170 +249,213 @@ public final class DAGScheduler implements TaskCompletionHandler {
         submitStage(finalStage);
     }
 
-    private void handleTaskCompleted(int stageId, int partitionIndex, Object result) {
+    private void handleTaskCompleted(
+            int stageId,
+            int stageAttemptId,
+            int partitionIndex,
+            Object result) {
         Stage stage = idToStage.get(stageId);
         if (stage == null) {
             return;
         }
-        if (failed.contains(stageId)) {
-            return;
-        }
+        // 成功结果不按尝试号过滤：Fetch 失败搁置 Stage 后，旧尝试里还在跑的
+        // Task 仍会把结果送达。账本（availableOutputs/job.finished）记入是
+        // 幂等的，新尝试据此跳过已经有结果的分区。
 
-        // 检查是否是 Fetch 恢复的 Map Task 完成
-        String recoveryKey = stageId + ":" + partitionIndex;
-        List<TaskToResubmit> recoveries = pendingRecoveries.remove(recoveryKey);
-        if (recoveries != null) {
-            // 清除恢复 Task 产生的临时计数
-            stageCompletedTasks.remove(stageId);
-            // 注册恢复后的 Map 输出
-            if (stage.shuffleMap() && result instanceof MapOutputStatus status) {
-                registerMapOutput(stage, status);
+        if (stage.shuffleMap()) {
+            // ShuffleMapTask 的返回值是 MapOutputStatus：输出在哪、每个桶多大
+            if (result instanceof MapOutputStatus status) {
+                stage.shuffleDependency().ifPresent(
+                        dependency -> dependency.registerMapOutput(status));
             }
-            for (TaskToResubmit pending : recoveries) {
-                Stage failedStage = idToStage.get(pending.stageId());
-                if (failedStage == null || failed.contains(pending.stageId())) {
-                    continue;
-                }
+            stage.addAvailableOutput(partitionIndex);
+            if (stage.isAvailable() && running.contains(stageId)) {
+                running.remove(stageId);
+                stage.clearFailures();
                 if (verbose) {
-                    System.out.println("  Map 输出已恢复，重新提交 "
-                            + failedStage.typeName() + " " + pending.stageId()
-                            + " 分区 " + pending.partitionIndex());
+                    System.out.println("[DAGScheduler] " + stage + " 全部分区输出就绪");
                 }
-                resubmitSingleTask(failedStage, pending.partitionIndex());
             }
             return;
         }
 
-        // ShuffleMapTask 完成时注册 Map 输出
-        if (stage.shuffleMap() && result instanceof MapOutputStatus status) {
-            registerMapOutput(stage, status);
+        ActiveJob job = activeJobs.get(stageId);
+        if (job == null) {
+            return;
         }
-
-        int completed = stageCompletedTasks.merge(stageId, 1, Integer::sum);
-
-        // ResultTask 的结果交给 JobWaiter
-        if (!stage.shuffleMap()) {
-            ActiveJob job = activeJobs.get(stageId);
-            if (job != null) {
-                job.waiter().taskSucceeded(partitionIndex, result);
-            }
+        if (job.isFinished(partitionIndex)) {
+            // 重复完成了同一个分区（旧尝试与新尝试、或重试竞态），只记一次
+            return;
         }
+        job.markFinished(partitionIndex);
+        job.waiter().taskSucceeded(partitionIndex, result);
 
-        int numPartitions = stage.rdd().partitions().size();
-        if (completed == numPartitions) {
-            completedStages.add(stageId);
+        if (job.numFinished() == job.numPartitions()) {
             running.remove(stageId);
-            stageCompletedTasks.remove(stageId);
-            taskRetryCounts.keySet().removeIf(k -> k.startsWith(stageId + ":"));
-            if (!stage.shuffleMap()) {
-                activeJobs.remove(stageId);
-            }
+            stage.clearFailures();
+            activeJobs.remove(stageId);
             if (verbose) {
                 System.out.println("[DAGScheduler] " + stage + " 全部分区完成");
             }
         }
     }
 
-    private void handleTaskFailed(int stageId, int partitionIndex, Throwable error) {
+    private void handleTaskFailed(int stageId, int stageAttemptId, int partitionIndex, Throwable error) {
         Stage stage = idToStage.get(stageId);
         if (stage == null) {
             return;
         }
 
         if (error instanceof FetchFailedException fetchFailure) {
-            handleFetchFailure(stage, partitionIndex, fetchFailure);
+            handleFetchFailure(stage, stageAttemptId, fetchFailure);
         } else {
-            handleTaskFailure(stage, partitionIndex, error);
+            // TaskSetManager 只上报 Fetch 失败；走到这里的普通异常视为防御分支
+            handleTaskSetFailed(stageId, "Unexpected task failure: " + error.getMessage());
         }
     }
 
-    // ── 容错：Task 重试 ────────────────────────────────────────
+    // ── 容错：TaskSet 放弃 ──────────────────────────────────────
 
-    private void handleTaskFailure(Stage stage, int partitionIndex, Throwable error) {
-        int stageId = stage.id();
-        String key = stageId + ":" + partitionIndex;
-        int retries = taskRetryCounts.getOrDefault(key, 0);
+    private void handleTaskSetFailed(int stageId, String reason) {
+        Stage stage = idToStage.get(stageId);
+        if (stage == null) {
+            return;
+        }
+        abortStage(stage, reason);
+    }
 
-        if (retries < maxTaskRetries) {
-            taskRetryCounts.put(key, retries + 1);
-            if (verbose) {
-                System.out.println("  [重试] " + taskDescription(stage, partitionIndex)
-                        + " 失败: " + error.getMessage()
-                        + "，开始第 " + (retries + 1) + " 次重试");
-            }
-            resubmitSingleTask(stage, partitionIndex);
-        } else {
-            running.remove(stageId);
-            failed.add(stageId);
-            if (verbose) {
-                System.out.println("  [失败] " + taskDescription(stage, partitionIndex)
-                        + " 已重试 " + retries + " 次，放弃");
-            }
-            ActiveJob job = activeJobs.get(stageId);
-            if (job != null) {
-                job.waiter().jobFailed(new IllegalStateException(
-                        taskDescription(stage, partitionIndex) + " failed after "
-                                + (retries + 1) + " attempts", error));
-                activeJobs.remove(stageId);
+    /**
+     * 放弃一个 Stage：不再参与调度，依赖它的作业宣告失败。
+     */
+    private void abortStage(Stage stage, String reason) {
+        running.remove(stage.id());
+        waiting.remove(stage.id());
+        failed.remove(stage.id());
+        aborted.add(stage.id());
+
+        if (verbose) {
+            System.out.println("[DAGScheduler] 放弃 " + stage + ": " + reason);
+        }
+
+        ActiveJob job = jobDependingOnStage(stage);
+        if (job != null) {
+            job.waiter().jobFailed(new IllegalStateException(reason));
+            activeJobs.remove(job.finalStage().id());
+        }
+    }
+
+    /**
+     * 找到以给定 Stage（或其下游 Stage）为最终 Stage 的活跃作业。
+     */
+    private ActiveJob jobDependingOnStage(Stage stage) {
+        for (ActiveJob job : activeJobs.values()) {
+            if (stageDependsOn(job.finalStage(), stage.id())) {
+                return job;
             }
         }
+        return null;
+    }
+
+    private boolean stageDependsOn(Stage stage, int stageId) {
+        if (stage.id() == stageId) {
+            return true;
+        }
+        for (Stage parent : stage.parents()) {
+            if (stageDependsOn(parent, stageId)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // ── 容错：Fetch 失败恢复 ───────────────────────────────────
 
     private void handleFetchFailure(
             Stage failedStage,
-            int failedPartitionIndex,
+            int stageAttemptId,
             FetchFailedException failure) {
-        int failedStageId = failedStage.id();
-
-        int fetchFailures = fetchFailureCounts.merge(failedStageId, 1, Integer::sum);
-        if (fetchFailures > MAX_FETCH_FAILURE_RECOVERIES) {
-            running.remove(failedStageId);
-            failed.add(failedStageId);
-            ActiveJob job = activeJobs.get(failedStageId);
-            if (job != null) {
-                job.waiter().jobFailed(new IllegalStateException(
-                        "fetch failure recovery exceeded limit", failure));
-                activeJobs.remove(failedStageId);
+        // 旧尝试的 Fetch 失败：这个 Stage 已经重提了新尝试，丢弃
+        if (stageAttemptId != failedStage.latestAttemptId()) {
+            if (verbose) {
+                System.out.println("[DAGScheduler] 忽略 " + failedStage + " 尝试 "
+                        + stageAttemptId + " 的 Fetch 失败：已有更新的尝试 "
+                        + failedStage.latestAttemptId());
             }
             return;
         }
 
-        Stage mapStage = findShuffleMapStage(failedStage, failure.dependency());
-        int mapPartitionIndex = failure.mapId();
-
-        // 注销丢失的 Map 输出，避免后续 Task 再读到旧路径
-        mapStage.shuffleDependency().ifPresent(
-                dependency -> dependency.unregisterMapOutput(mapPartitionIndex));
-
-        if (verbose) {
-            System.out.println("  [Fetch 失败] Reduce 分区 " + failure.reduceId()
-                    + " 无法读取 Map 分区 " + mapPartitionIndex + " 的输出");
-            System.out.println("  重新提交 " + mapStage.typeName() + " " + mapStage.id()
-                    + " 的 Map 分区 " + mapPartitionIndex);
+        if (failedStage.failedOnFetchAndShouldAbort(stageAttemptId)) {
+            abortStage(failedStage, failedStage + " 已连续 "
+                    + Stage.MAX_CONSECUTIVE_FETCH_FAILURES + " 次 Fetch 失败，放弃恢复");
+            return;
         }
 
-        // 重算丢失的 Map 分区
-        resubmitSingleTask(mapStage, mapPartitionIndex);
+        // 异常里的 dependency 经过 Socket 序列化是副本，对象引用已失效；
+        // shuffleId 是稳定标识，凭它查缓存定位来源 Stage
+        Stage mapStage = shuffleToMapStage.get(failure.dependency().shuffleId());
+        if (mapStage == null) {
+            throw new IllegalStateException("fetch failure does not belong to a known shuffle");
+        }
 
-        // 记录：Map 输出恢复后需要重新提交的 Task
-        String recoveryKey = mapStage.id() + ":" + mapPartitionIndex;
-        pendingRecoveries.computeIfAbsent(recoveryKey, k -> new ArrayList<>())
-                .add(new TaskToResubmit(failedStageId, failedPartitionIndex));
+        if (verbose) {
+            System.out.println("  [Fetch 失败] " + failedStage.typeName() + " " + failedStage.id()
+                    + " 尝试 " + stageAttemptId + " 的 Reduce 分区 " + failure.reduceId()
+                    + " 读不到 Map 分区 " + failure.mapId() + " 的输出");
+        }
+
+        // 从两本账里都删掉丢失的分区：输出位置账本避免读到旧路径，调度账本让重提只补算它
+        mapStage.removeAvailableOutput(failure.mapId());
+        mapStage.shuffleDependency().ifPresent(
+                dependency -> dependency.unregisterMapOutput(failure.mapId()));
+
+        // 失败的 Stage 退出运行，与丢失输出的 mapStage 一起等延迟重提
+        running.remove(failedStage.id());
+        if (failed.isEmpty()) {
+            // 同一尝试可能并发收到多个 Fetch 失败，只安排一次重提
+            messageScheduler.schedule(
+                    () -> putEvent(new DAGSchedulerEvent.ResubmitFailedStages()),
+                    RESUBMIT_TIMEOUT_MILLIS,
+                    TimeUnit.MILLISECONDS);
+        }
+        failed.add(failedStage.id());
+        failed.add(mapStage.id());
+    }
+
+    /**
+     * 延迟重提因 Fetch 失败搁置的 Stage。等待的这一小段时间里，
+     * 旧尝试中还在跑的 Task 已经把结果送达，新尝试只补真正的缺口。
+     */
+    private void handleResubmitFailedStages() {
+        if (failed.isEmpty()) {
+            return;
+        }
+        if (verbose) {
+            System.out.println("[DAGScheduler] 重提 Fetch 失败搁置的 Stage: " + failed);
+        }
+        List<Integer> toResubmit = new ArrayList<>(failed);
+        failed.clear();
+        toResubmit.sort(Comparator.comparingInt(id -> idToStage.get(id).firstJobId()));
+        for (Integer stageId : toResubmit) {
+            submitStage(idToStage.get(stageId));
+        }
     }
 
     // ── Stage 状态机 ────────────────────────────────────────────
 
+    /**
+     * 提交一个 Stage：父 Stage 的输出都齐了，就提交缺失分区的 Task；否则放进 waiting。
+     */
     private void submitStage(Stage stage) {
         int id = stage.id();
-        if (waiting.contains(id) || running.contains(id) || failed.contains(id)) {
+        if (waiting.contains(id) || running.contains(id) || failed.contains(id)
+                || aborted.contains(id)) {
             return;
         }
 
         List<Stage> missing = getMissingParentStages(stage);
 
         if (missing.isEmpty()) {
+            // 父 Stage 输出都可用，可以直接跑
             SerializableFunction<Iterator<?>, ?> func = null;
             if (!stage.shuffleMap()) {
                 ActiveJob job = activeJobs.get(id);
@@ -401,82 +466,101 @@ public final class DAGScheduler implements TaskCompletionHandler {
             submitMissingTasks(stage, func);
             running.add(id);
             if (verbose) {
-                System.out.println("[DAGScheduler] 提交 " + stage + " → running");
+                System.out.println("[DAGScheduler] 提交 " + stage
+                        + " 尝试 " + stage.latestAttemptId() + " → running");
             }
         } else {
+            // 有父 Stage 的输出不齐，先等待
             for (Stage parent : missing) {
                 submitStage(parent);
             }
             waiting.add(id);
             if (verbose) {
                 System.out.println("[DAGScheduler] " + stage + " → waiting（缺少 "
-                        + missing.stream().map(Stage::id).toList() + "）");
+                        + missing.stream().map(Stage::id).toList() + " 的输出）");
             }
         }
     }
 
+    /**
+     * 每次事件处理完后调用：检查 waiting 的 Stage 是否可以推进。
+     */
     private void submitWaitingStages() {
         if (waiting.isEmpty()) {
             return;
         }
+        // 按 firstJobId 排序（FIFO：jobId 小的先跑）
         List<Integer> sorted = new ArrayList<>(waiting);
-        sorted.sort(Comparator.comparingInt(id -> idToStage.get(id).priority()));
+        sorted.sort(Comparator.comparingInt(id -> idToStage.get(id).firstJobId()));
         waiting.clear();
         for (Integer stageId : sorted) {
             submitStage(idToStage.get(stageId));
         }
     }
 
+    /**
+     * 输出还不齐的父 Stage。
+     */
     private List<Stage> getMissingParentStages(Stage stage) {
         return stage.parents().stream()
-                .filter(p -> !completedStages.contains(p.id()))
+                .filter(p -> !p.isAvailable())
                 .collect(Collectors.toList());
     }
 
     // ── Stage 划分 ─────────────────────────────────────────────
 
-    private Stage newResultStage(RDD<?> rdd, int priority) {
-        List<Stage> parents = getParentStages(rdd, priority);
+    private Stage newResultStage(RDD<?> rdd, int firstJobId) {
+        List<Stage> parents = getParentStages(rdd, firstJobId);
         Stage stage = new Stage(
                 nextStageId.getAndIncrement(),
                 rdd,
                 false,
                 parents,
                 Optional.empty(),
-                priority);
+                firstJobId);
         idToStage.put(stage.id(), stage);
         return stage;
     }
 
-    private Stage newShuffleMapStage(ShuffleDependency<?, ?> dependency, int priority) {
-        List<Stage> parents = getParentStages(dependency.rdd(), priority);
+    /**
+     * 取出这条宽依赖对应的 ShuffleMapStage；缓存里没有才创建。
+     * 缓存里的 Stage 保留第一次创建它的 Job 的优先级。
+     */
+    private Stage getShuffleMapStage(ShuffleDependency<?, ?> dependency, int firstJobId) {
+        return shuffleToMapStage.computeIfAbsent(
+                dependency.shuffleId(),
+                id -> newShuffleMapStage(dependency, firstJobId));
+    }
+
+    private Stage newShuffleMapStage(ShuffleDependency<?, ?> dependency, int firstJobId) {
+        List<Stage> parents = getParentStages(dependency.rdd(), firstJobId);
         Stage stage = new Stage(
                 nextStageId.getAndIncrement(),
                 dependency.rdd(),
                 true,
                 parents,
                 Optional.of(dependency),
-                priority);
+                firstJobId);
         idToStage.put(stage.id(), stage);
         return stage;
     }
 
-    private List<Stage> getParentStages(RDD<?> rdd, int priority) {
+    private List<Stage> getParentStages(RDD<?> rdd, int firstJobId) {
         Set<Stage> parents = new LinkedHashSet<>();
         Set<RDD<?>> visited = new HashSet<>();
-        visit(rdd, parents, visited, priority);
+        visit(rdd, parents, visited, firstJobId);
         return List.copyOf(parents);
     }
 
-    private void visit(RDD<?> rdd, Set<Stage> parents, Set<RDD<?>> visited, int priority) {
+    private void visit(RDD<?> rdd, Set<Stage> parents, Set<RDD<?>> visited, int firstJobId) {
         if (!visited.add(rdd)) {
             return;
         }
         for (Dependency<?> dependency : rdd.dependencies()) {
             if (dependency instanceof ShuffleDependency<?, ?> shuffleDependency) {
-                parents.add(newShuffleMapStage(shuffleDependency, priority));
+                parents.add(getShuffleMapStage(shuffleDependency, firstJobId));
             } else {
-                visit(dependency.rdd(), parents, visited, priority);
+                visit(dependency.rdd(), parents, visited, firstJobId);
             }
         }
     }
@@ -484,107 +568,68 @@ public final class DAGScheduler implements TaskCompletionHandler {
     // ── Task 提交 ───────────────────────────────────────────────
 
     @SuppressWarnings({"unchecked", "rawtypes"})
-    private void submitMissingTasks(Stage stage, SerializableFunction<Iterator<?>, ?> partitionFunction) {
+    private void submitMissingTasks(
+            Stage stage,
+            SerializableFunction<Iterator<?>, ?> partitionFunction) {
+        // 每次提交都开启新一次尝试；旧尝试的 Task 若还在跑，
+        // 之后送达的 Fetch 失败会因尝试号过期被丢弃
+        int attemptId = stage.makeNewStageAttempt();
+        List<Integer> partitionsToCompute;
+
         if (stage.shuffleMap()) {
             ShuffleDependency dependency = stage.shuffleDependency()
                     .orElseThrow(() -> new IllegalStateException("missing shuffle dependency"));
+            partitionsToCompute = stage.findMissingPartitions();
+
             RDD<?> rdd = stage.rdd();
             List tasks = new ArrayList<>();
-            for (Partition partition : rdd.partitions()) {
+            for (int partitionIndex : partitionsToCompute) {
+                Partition partition = rdd.partitions().get(partitionIndex);
                 tasks.add(new ShuffleMapTask(stage.id(), rdd, partition, dependency));
             }
-            taskScheduler.submitTasks(tasks, stage.id(), this);
+            if (!tasks.isEmpty()) {
+                if (verbose) {
+                    System.out.println("[DAGScheduler] " + stage + " 尝试 " + attemptId
+                            + " 提交 Map 分区 " + partitionsToCompute);
+                }
+                taskScheduler.submitTasks(
+                        tasks, toIntArray(partitionsToCompute), stage.id(), attemptId, this);
+            }
         } else {
             if (partitionFunction == null) {
                 throw new IllegalStateException("ResultStage needs partitionFunction");
             }
+            ActiveJob job = activeJobs.get(stage.id());
+            partitionsToCompute = new ArrayList<>();
+            for (int partitionIndex = 0; partitionIndex < job.numPartitions(); partitionIndex++) {
+                if (!job.isFinished(partitionIndex)) {
+                    partitionsToCompute.add(partitionIndex);
+                }
+            }
+
             RDD<?> rdd = stage.rdd();
             List tasks = new ArrayList<>();
-            for (Partition partition : rdd.partitions()) {
+            for (int partitionIndex : partitionsToCompute) {
+                Partition partition = rdd.partitions().get(partitionIndex);
                 tasks.add(new ResultTask(
                         stage.id(), rdd, partition, partitionFunction, verbose));
             }
-            taskScheduler.submitTasks(tasks, stage.id(), this);
-        }
-    }
-
-    /**
-     * 重新提交单个分区的 Task（用于 Task 重试或 Fetch 恢复后重提失败 Task）。
-     */
-    @SuppressWarnings({"unchecked", "rawtypes"})
-    private void resubmitSingleTask(Stage stage, int partitionIndex) {
-        SerializableFunction<Iterator<?>, ?> func = null;
-        if (!stage.shuffleMap()) {
-            ActiveJob job = activeJobs.get(stage.id());
-            if (job != null) {
-                func = job.partitionFunction();
+            if (!tasks.isEmpty()) {
+                if (verbose) {
+                    System.out.println("[DAGScheduler] " + stage + " 尝试 " + attemptId
+                            + " 提交结果分区 " + partitionsToCompute);
+                }
+                taskScheduler.submitTasks(
+                        tasks, toIntArray(partitionsToCompute), stage.id(), attemptId, this);
             }
         }
-        RDD<?> rdd = stage.rdd();
-        Partition partition = rdd.partitions().get(partitionIndex);
-        Task<?> task;
-        if (stage.shuffleMap()) {
-            ShuffleDependency dependency = stage.shuffleDependency()
-                    .orElseThrow(() -> new IllegalStateException("missing shuffle dependency"));
-            task = new ShuffleMapTask(stage.id(), rdd, partition, dependency);
-        } else {
-            if (func == null) {
-                throw new IllegalStateException("ResultStage needs partitionFunction");
-            }
-            task = new ResultTask(stage.id(), rdd, partition, func, verbose);
-        }
-        taskScheduler.submitTask(task, stage.id(), partitionIndex, this);
     }
 
-    // ── Map 输出注册 ───────────────────────────────────────────
-
-    @SuppressWarnings({"unchecked", "rawtypes"})
-    private void registerMapOutput(Stage stage, MapOutputStatus status) {
-        stage.shuffleDependency().ifPresent(
-                dependency -> dependency.registerMapOutput(status));
-    }
-
-    // ── 辅助方法 ───────────────────────────────────────────────
-
-    private Stage findShuffleMapStage(Stage stage, ShuffleDependency<?, ?> dependency) {
-        Stage result = findShuffleMapStageOrNull(stage, dependency);
-        if (result == null) {
-            throw new IllegalStateException("fetch failure does not belong to stage tree");
+    private static int[] toIntArray(List<Integer> values) {
+        int[] result = new int[values.size()];
+        for (int i = 0; i < values.size(); i++) {
+            result[i] = values.get(i);
         }
         return result;
-    }
-
-    private Stage findShuffleMapStageOrNull(Stage stage, ShuffleDependency<?, ?> dependency) {
-        if (sameShuffleDependency(stage.shuffleDependency().orElse(null), dependency)) {
-            return stage;
-        }
-        for (Stage parent : stage.parents()) {
-            Stage result = findShuffleMapStageOrNull(parent, dependency);
-            if (result != null) {
-                return result;
-            }
-        }
-        return null;
-    }
-
-    private boolean sameShuffleDependency(
-            ShuffleDependency<?, ?> left,
-            ShuffleDependency<?, ?> right) {
-        if (left == right) {
-            return true;
-        }
-        if (left == null || right == null) {
-            return false;
-        }
-        return left.shuffleId().equals(right.shuffleId());
-    }
-
-    private static String taskDescription(Stage stage, int partitionIndex) {
-        String taskType = stage.shuffleMap() ? "ShuffleMapTask" : "ResultTask";
-        return taskType + "(partition=" + partitionIndex + ")";
-    }
-
-    /** 等待 Map 输出恢复后需要重新提交的 Task 坐标。 */
-    private record TaskToResubmit(int stageId, int partitionIndex) {
     }
 }

@@ -31,7 +31,7 @@ final class DataFrameTest {
             Scan scan = assertInstanceOf(
                     Scan.class,
                     result.queryExecution().optimized().children().get(0));
-            assertEquals(List.of("name", "salary", "department"), scan.requiredColumns());
+            assertEquals(List.of("name", "salary"), scan.requiredColumns());
             assertEquals(1, scan.pushedFilters().size());
             assertTrue(result.explainString().contains("Project(name, salary)"));
         }

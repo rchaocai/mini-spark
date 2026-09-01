@@ -55,6 +55,8 @@ public final class DAGScheduler implements TaskCompletionHandler {
 
     // stageId → Stage 对象
     private final Map<Integer, Stage> idToStage = new HashMap<>();
+    // shuffleId → ShuffleMapStage，同一个 shuffle 永远对应同一个 Stage
+    private final Map<Integer, Stage> shuffleToMapStage = new HashMap<>();
     // stageId → 已完成的 Task 数
     private final Map<Integer, Integer> stageCompletedTasks = new HashMap<>();
     // finalStageId → ActiveJob
@@ -350,6 +352,16 @@ public final class DAGScheduler implements TaskCompletionHandler {
         return stage;
     }
 
+    /**
+     * 取出这条宽依赖对应的 ShuffleMapStage；缓存里没有才创建。
+     * 缓存里的 Stage 保留第一次创建它的 Job 的优先级。
+     */
+    private Stage getShuffleMapStage(ShuffleDependency<?, ?> dependency, int priority) {
+        return shuffleToMapStage.computeIfAbsent(
+                dependency.shuffleId(),
+                id -> newShuffleMapStage(dependency, priority));
+    }
+
     private Stage newShuffleMapStage(ShuffleDependency<?, ?> dependency, int priority) {
         List<Stage> parents = getParentStages(dependency.rdd(), priority);
         Stage stage = new Stage(
@@ -376,7 +388,7 @@ public final class DAGScheduler implements TaskCompletionHandler {
         }
         for (Dependency<?> dependency : rdd.dependencies()) {
             if (dependency instanceof ShuffleDependency<?, ?> shuffleDependency) {
-                parents.add(newShuffleMapStage(shuffleDependency, priority));
+                parents.add(getShuffleMapStage(shuffleDependency, priority));
             } else {
                 visit(dependency.rdd(), parents, visited, priority);
             }

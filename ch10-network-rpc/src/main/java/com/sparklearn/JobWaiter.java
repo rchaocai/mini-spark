@@ -33,7 +33,8 @@ public final class JobWaiter<T> implements JobListener {
     @SuppressWarnings("unchecked")
     public synchronized void taskSucceeded(int index, Object result) {
         if (jobFinished) {
-            throw new IllegalStateException("taskSucceeded() called on a finished JobWaiter");
+            // 作业已经结束，迟到的结果直接丢弃
+            return;
         }
         results.set(index, (T) result);
         finishedTasks++;
@@ -46,7 +47,8 @@ public final class JobWaiter<T> implements JobListener {
     @Override
     public synchronized void jobFailed(Throwable error) {
         if (jobFinished) {
-            throw new IllegalStateException("jobFailed() called on a finished JobWaiter");
+            // 作业已经结束，迟到的失败直接丢弃
+            return;
         }
         jobFinished = true;
         this.error = error;

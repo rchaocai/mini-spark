@@ -29,7 +29,7 @@ public final class Main {
                 new KeyValuePair<>("java", 1),
                 new KeyValuePair<>("spark", 1),
                 new KeyValuePair<>("hello", 1));
-        System.out.println("原始数据: " + words);
+        System.out.println("文本输入: " + words);
         System.out.println("期望: hello→4, world→2, spark→2, java→1\n");
 
         int numReducePartitions = 2;
@@ -49,7 +49,7 @@ public final class Main {
             rdd.iterator(partition).forEachRemaining(partData::add);
             System.out.println("分区 " + partition.index() + ": " + partData);
         }
-        System.out.println("—— 同一个 key 已经散到多个分区里了，光看局部结果不够\n");
+        System.out.println("—— 同一个 key 已经分布在多个分区，仅看局部结果不够\n");
 
         System.out.println("=== 3. RDD 血缘 ===");
         MapPartitionsRDD<KeyValuePair<String, Integer>, KeyValuePair<String, Integer>> mapped =
@@ -60,9 +60,13 @@ public final class Main {
         ShuffledRDD<String, Integer> shuffled = mapped.reduceByKey(
                 Integer::sum, numReducePartitions);
         System.out.println("       └─ ShuffledRDD（宽依赖，切 Stage）");
-        System.out.println("—— 这里只是构造结果 RDD，还没有真正写文件\n");
+        System.out.println("—— 这里只是构造结果 RDD，还没有实际写文件\n");
 
         System.out.println("=== 4. DAGScheduler 执行 collect ===");
         System.out.println("reduceByKey 结果: " + shuffled.collect());
+
+        System.out.println("\n=== 5. 再执行一次 collect ===");
+        System.out.println("reduceByKey 结果: " + shuffled.collect());
+        System.out.println("—— 同一个 shuffle 的 ShuffleMapStage 只跑一次，第二次直接复用中间文件");
     }
 }

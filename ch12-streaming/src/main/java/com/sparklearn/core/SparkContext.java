@@ -4,7 +4,8 @@ import com.sparklearn.core.rdd.FileRDD;
 import com.sparklearn.core.rdd.ListRDD;
 import com.sparklearn.core.rdd.RDD;
 import com.sparklearn.core.scheduler.DAGScheduler;
-import com.sparklearn.core.scheduler.LocalTaskScheduler;
+import com.sparklearn.core.scheduler.LocalSchedulerBackend;
+import com.sparklearn.core.scheduler.SchedulerBackend;
 import com.sparklearn.core.scheduler.TaskScheduler;
 import com.sparklearn.core.storage.BlockManagerMaster;
 import com.sparklearn.core.storage.Broadcast;
@@ -20,48 +21,58 @@ import java.util.concurrent.atomic.AtomicInteger;
 /**
  * 最小版 SparkContext：保存调度器，并作为 action 进入 DAG 调度层的入口。
  *
- * <p>本章的变化：构造时启动 DAGScheduler 的事件循环线程，关闭时先停事件循环再关
- * TaskScheduler。Task 重试上限通过构造参数传入 DAGScheduler，由它在事件循环里
- * 统一处理。
+ * <p>分层：DAGScheduler 只跟 {@link TaskScheduler} 打交道；TaskScheduler 决定
+ * "跑什么"（失败计数与重试在它的 TaskSetManager 里），"送到哪"交给
+ * {@link SchedulerBackend}——构造时插上 {@link LocalSchedulerBackend} 就是本地
+ * 模式，插上 NetworkSchedulerBackend 就是集群模式。
+ *
+ * <p>它还负责分配两个编号：每个 RDD 的 rddId，以及每条 ShuffleDependency 的
+ * shuffleId（跨 JVM 的稳定标识，DAGScheduler 用它缓存 ShuffleMapStage、定位
+ * 丢失输出所属的 Stage）。
  */
 public final class SparkContext implements AutoCloseable {
 
-    private static final int DEFAULT_MAX_TASK_RETRIES = 3;
+    private static final int DEFAULT_MAX_TASK_FAILURES = 4;
 
     private final TaskScheduler taskScheduler;
     private final DAGScheduler dagScheduler;
     private final BlockManagerMaster blockManagerMaster = new BlockManagerMaster();
     private final AtomicInteger nextRddId = new AtomicInteger();
+    private final AtomicInteger nextShuffleId = new AtomicInteger(0);
     private volatile File checkpointRoot;
 
     public SparkContext(int numberOfThreads) {
-        this(numberOfThreads, DEFAULT_MAX_TASK_RETRIES, false);
+        this(numberOfThreads, DEFAULT_MAX_TASK_FAILURES, false);
     }
 
     public SparkContext(int numberOfThreads, boolean verbose) {
-        this(numberOfThreads, DEFAULT_MAX_TASK_RETRIES, verbose);
+        this(numberOfThreads, DEFAULT_MAX_TASK_FAILURES, verbose);
     }
 
     public SparkContext(
             int numberOfThreads,
-            int maxTaskRetries,
+            int maxTaskFailures,
             boolean verbose) {
-        this(new LocalTaskScheduler(numberOfThreads), maxTaskRetries, verbose);
+        this(new LocalSchedulerBackend(numberOfThreads), maxTaskFailures, verbose);
     }
 
-    public SparkContext(TaskScheduler taskScheduler, boolean verbose) {
-        this(taskScheduler, DEFAULT_MAX_TASK_RETRIES, verbose);
+    public SparkContext(SchedulerBackend backend, boolean verbose) {
+        this(backend, DEFAULT_MAX_TASK_FAILURES, verbose);
     }
 
     public SparkContext(
-            TaskScheduler taskScheduler,
-            int maxTaskRetries,
+            SchedulerBackend backend,
+            int maxTaskFailures,
             boolean verbose) {
-        this.taskScheduler = Objects.requireNonNull(taskScheduler, "taskScheduler");
+        this.taskScheduler = new TaskScheduler(
+                Objects.requireNonNull(backend, "backend"), maxTaskFailures, verbose);
         taskScheduler.setBlockManagerMaster(blockManagerMaster);
-        this.dagScheduler = new DAGScheduler(
-                taskScheduler, maxTaskRetries, verbose, blockManagerMaster);
+        this.dagScheduler = new DAGScheduler(taskScheduler, verbose, blockManagerMaster);
         this.dagScheduler.start();
+    }
+
+    public int newShuffleId() {
+        return nextShuffleId.getAndIncrement();
     }
 
     public <T> RDD<T> parallelize(List<T> data, int numberOfPartitions) {

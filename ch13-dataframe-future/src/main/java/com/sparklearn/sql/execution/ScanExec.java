@@ -4,6 +4,7 @@ import com.sparklearn.core.rdd.RDD;
 import com.sparklearn.sql.Row;
 import com.sparklearn.sql.Schema;
 import com.sparklearn.sql.catalyst.expressions.Expression;
+import com.sparklearn.sql.sources.SupportsPushdownFilters;
 
 import java.util.List;
 import java.util.stream.Collectors;
@@ -24,6 +25,12 @@ public record ScanExec(
     public ScanExec {
         requiredColumns = List.copyOf(requiredColumns);
         pushedFilters = List.copyOf(pushedFilters);
+        // 规划阶段下推：在构造 Scan 时就把优化器下推的谓词交给支持的数据源 RDD
+        //（如 IcebergScanRDD），让它在规划分区时做文件级裁剪。无论后续走
+        // whole-stage codegen 还是 execute()，数据源都能提前拿到谓词。
+        if (rdd instanceof SupportsPushdownFilters pushdown) {
+            pushdown.pushFilters(pushedFilters);
+        }
     }
 
     @Override
@@ -31,6 +38,8 @@ public record ScanExec(
         // 绑定 schema：原始 Row 只有 nameToIndex，绑上 sourceSchema 后才有 ExprId→index 映射。
         // 下游 Attribute.eval(row) 用 ExprId 精确取值，JOIN 同名列场景关键。
         RDD<Row> current = rdd.map(row -> row.withSchema(sourceSchema));
+        // 行级残差过滤：数据源的文件级裁剪可能不精确（metrics 是粗粒度的），
+        // 仍需逐行评估下推谓词，保证结果正确。
         for (Expression filter : pushedFilters) {
             current = current.filter(row -> Boolean.TRUE.equals(filter.eval(row)));
         }

@@ -62,7 +62,7 @@ public final class Main {
                 new KeyValuePair<>("hello", 1));
 
         try (SparkContext sc = new SparkContext(
-                new NetworkTaskScheduler(executorAddresses),
+                new NetworkSchedulerBackend(executorAddresses),
                 2,
                 true)) {
             long started = System.nanoTime();

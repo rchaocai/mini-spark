@@ -57,8 +57,8 @@ public final class Main {
     /**
      * 第 9 章讲过两层恢复为什么这么设计；这里把它们跑起来，看运行时的样子。
      *
-     * <p>第一层：Task 抛异常，DAGScheduler 在事件循环里只重试这一个 Task。
-     * 第二层：Map 输出文件丢失，DAGScheduler 回到父 Stage，只重算丢失的那个 Map 分区。
+     * <p>第一层：Task 抛异常，TaskSetManager 只重试这一个 Task。
+     * 第二层：Map 输出文件丢失，DAGScheduler 回到父 Stage，只补算丢失的那个 Map 分区。
      */
     private static void runFaultRecovery() {
         System.out.println();
@@ -78,9 +78,9 @@ public final class Main {
                 new KeyValuePair<>("hello", 1));
 
         // --- 第一层：Task 抛异常 → DAGScheduler 重试同一个 Task ---
-        System.out.println("\n【第一层】Task 抛异常 → DAGScheduler 重试同一个 Task");
+        System.out.println("\n【第一层】Task 抛异常 → TaskSetManager 重试同一个 Task");
         AtomicInteger transientFailures = new AtomicInteger(1);
-        try (SparkContext sc = new SparkContext(2, 1, true)) {
+        try (SparkContext sc = new SparkContext(2, 4, true)) {
             ShuffledRDD<String, Integer> counts = sc.parallelize(pairs, 3)
                     .failOnNext(0, 2, transientFailures)
                     .reduceByKey((Integer left, Integer right) -> left + right, 2);
@@ -89,7 +89,7 @@ public final class Main {
 
         // --- 第二层：Map 输出文件丢失 → FetchFailed → 回父 Stage 重算 ---
         System.out.println("\n【第二层】Map 输出文件丢失 → FetchFailed → 回父 Stage 重算");
-        try (SparkContext sc = new SparkContext(2, 0, true)) {
+        try (SparkContext sc = new SparkContext(2, 4, true)) {
             ShuffledRDD<String, Integer> shuffled = sc.parallelize(pairs, 3)
                     .reduceByKey((Integer left, Integer right) -> left + right, 2);
             // Reduce 分区 0 第一次计算前，删掉 map 分区 1 的输出文件

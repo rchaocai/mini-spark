@@ -17,20 +17,22 @@ import org.junit.jupiter.api.Test;
 /**
  * 容错测试：Task 重试与 Fetch 失败恢复。
  *
- * <p>本章的容错逻辑全部在 DAGScheduler 的事件循环里处理：
  * <ul>
- *   <li>普通 Task 异常 → DAGScheduler 重试同一个 Task（≤ maxTaskRetries 次）</li>
- *   <li>FetchFailedException → DAGScheduler 重算来源 Map 分区，恢复后只重提失败 Task</li>
+ *   <li>普通 Task 异常 → TaskSetManager 在 TaskScheduler 一侧重试
+ *       （最多尝试 maxTaskFailures 次），DAGScheduler 不参与</li>
+ *   <li>FetchFailedException → DAGScheduler 删掉丢失输出的记账，
+ *       父 Stage 只重算缺失的 Map 分区；失败的 Stage 开新尝试，
+ *       只重跑还没有结果的分区</li>
  * </ul>
  */
 final class FaultToleranceTest {
 
     @Test
-    void dagSchedulerRetriesOnlyTheFailedTask() {
+    void taskSetManagerRetriesOnlyTheFailedTask() {
         AtomicInteger failedTaskAttempts = new AtomicInteger();
         AtomicInteger healthyTaskAttempts = new AtomicInteger();
 
-        try (SparkContext sc = new SparkContext(2, 1, false)) {
+        try (SparkContext sc = new SparkContext(2, 2, false)) {
             RDD<Integer> source = sc.parallelize(List.of(1, 2, 3, 4), 2);
             RDD<Integer> faulty = new FailingOnceRDD<>(
                     source,
@@ -48,10 +50,10 @@ final class FaultToleranceTest {
     }
 
     @Test
-    void dagSchedulerStopsAfterRetryLimit() {
+    void jobFailsAfterTaskRetryLimit() {
         AtomicInteger attempts = new AtomicInteger();
 
-        try (SparkContext sc = new SparkContext(1, 1, false)) {
+        try (SparkContext sc = new SparkContext(1, 2, false)) {
             RDD<Integer> source = sc.parallelize(List.of(1, 2), 1);
             RDD<Integer> alwaysFails = new AlwaysFailingRDD<>(source, attempts);
 
@@ -60,7 +62,7 @@ final class FaultToleranceTest {
                     () -> alwaysFails.collect());
         }
 
-        // 第一次执行 + 1 次重试 = 2 次尝试
+        // 最多尝试 2 次
         assertEquals(2, attempts.get());
     }
 
@@ -68,7 +70,7 @@ final class FaultToleranceTest {
     void resultTaskRecomputesTheFailedPartitionFromLineage() {
         AtomicInteger remainingFailures = new AtomicInteger(1);
 
-        try (SparkContext sc = new SparkContext(2, 1, false)) {
+        try (SparkContext sc = new SparkContext(2, 2, false)) {
             RDD<Integer> source = sc.parallelize(
                     List.of(1, 2, 3, 4, 5, 6),
                     3);
@@ -90,7 +92,7 @@ final class FaultToleranceTest {
     void shuffleMapTaskRecomputesTheFailedMapPartition() {
         AtomicInteger remainingFailures = new AtomicInteger(1);
 
-        try (SparkContext sc = new SparkContext(2, 1, false)) {
+        try (SparkContext sc = new SparkContext(2, 2, false)) {
             RDD<KeyValuePair<String, Integer>> source =
                     sc.parallelize(words(), 3);
             ShuffledRDD<String, Integer> shuffled = source
@@ -113,14 +115,15 @@ final class FaultToleranceTest {
     }
 
     @Test
-    void fetchFailureRecomputesOnlyTheMissingMapOutput() {
-        AtomicIntegerArray computeCounts = new AtomicIntegerArray(3);
+    void fetchFailureRecomputesOnlyTheMissingMapOutputAndFailedPartition() {
+        AtomicIntegerArray mapComputeCounts = new AtomicIntegerArray(3);
+        AtomicIntegerArray reduceComputeCounts = new AtomicIntegerArray(2);
 
-        try (SparkContext sc = new SparkContext(2, 0, false)) {
+        try (SparkContext sc = new SparkContext(2, 4, false)) {
             RDD<KeyValuePair<String, Integer>> source =
                     sc.parallelize(words(), 3);
             RDD<KeyValuePair<String, Integer>> counted =
-                    new CountingRDD<>(source, computeCounts);
+                    new CountingRDD<>(source, mapComputeCounts);
             ShuffledRDD<String, Integer> shuffled = counted.reduceByKey(
                     (left, right) -> left + right,
                     2);
@@ -129,17 +132,23 @@ final class FaultToleranceTest {
                             shuffled,
                             1,
                             0);
+            RDD<KeyValuePair<String, Integer>> reduceCounted =
+                    new CountingRDD<>(missingOutput, reduceComputeCounts);
 
             try {
                 assertEquals(Map.of(
                         "hello", 4,
                         "world", 2,
                         "spark", 2,
-                        "java", 1), toMap(missingOutput.collect()));
-                assertEquals(1, computeCounts.get(0));
-                assertEquals(2, computeCounts.get(1));
-                assertEquals(1, computeCounts.get(2));
+                        "java", 1), toMap(reduceCounted.collect()));
+                // Map 分区 1 的输出被删，重算的只有它
+                assertEquals(1, mapComputeCounts.get(0));
+                assertEquals(2, mapComputeCounts.get(1));
+                assertEquals(1, mapComputeCounts.get(2));
                 assertTrue(shuffled.mapOutputFile(1, 0).isFile());
+                // Reduce 分区 0 首次读取失败，新尝试里只重跑它；分区 1 不重跑
+                assertEquals(2, reduceComputeCounts.get(0));
+                assertEquals(1, reduceComputeCounts.get(1));
             } finally {
                 cleanup(shuffled.shuffleDir());
             }

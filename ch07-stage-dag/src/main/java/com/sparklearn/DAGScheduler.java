@@ -1,10 +1,12 @@
 package com.sparklearn;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -16,11 +18,21 @@ import java.util.function.Function;
  *
  * <p>DAGScheduler 决定哪些 Stage 必须先完成，并为 Stage 的分区创建 Task；
  * TaskScheduler 只负责把这些 Task 提交到线程池。
+ *
+ * <p>同一个 shuffle 只会有一个 ShuffleMapStage：shuffleId 到 Stage 的映射
+ * 存在 {@link #shuffleToMapStage} 里，构造 Stage 树时先查缓存。一个
+ * ShuffleMapStage 跑完之后，中间文件留在磁盘上；后续的 action 再触发
+ * 同一个 shuffle，直接复用这些文件，不再重算。
  */
 public final class DAGScheduler {
 
     private final AtomicInteger nextStageId = new AtomicInteger(0);
     private final boolean verbose;
+
+    // shuffleId → ShuffleMapStage，同一个 shuffle 永远对应同一个 Stage
+    private final Map<Integer, Stage> shuffleToMapStage = new HashMap<>();
+    // 已经跑完的 Stage，中间文件已在磁盘上
+    private final Set<Integer> completedStages = new HashSet<>();
 
     public DAGScheduler() {
         this(false);
@@ -66,7 +78,7 @@ public final class DAGScheduler {
             throw new IllegalArgumentException("finalStage must be a ResultStage");
         }
 
-        return submitStage(finalStage, taskScheduler, partitionFunction, new HashSet<>());
+        return submitStage(finalStage, taskScheduler, partitionFunction);
     }
 
     private Stage newResultStage(RDD<?> rdd) {
@@ -77,6 +89,15 @@ public final class DAGScheduler {
                 false,
                 parents,
                 Optional.empty());
+    }
+
+    /**
+     * 取出这条宽依赖对应的 ShuffleMapStage；缓存里没有才创建。
+     */
+    private Stage getShuffleMapStage(ShuffleDependency<?, ?> dependency) {
+        return shuffleToMapStage.computeIfAbsent(
+                dependency.shuffleId(),
+                id -> newShuffleMapStage(dependency));
     }
 
     private Stage newShuffleMapStage(ShuffleDependency<?, ?> dependency) {
@@ -106,7 +127,7 @@ public final class DAGScheduler {
 
         for (Dependency<?> dependency : rdd.dependencies()) {
             if (dependency instanceof ShuffleDependency<?, ?> shuffleDependency) {
-                parents.add(newShuffleMapStage(shuffleDependency));
+                parents.add(getShuffleMapStage(shuffleDependency));
             } else {
                 visit(dependency.rdd(), parents, visited);
             }
@@ -117,10 +138,9 @@ public final class DAGScheduler {
     private <T, U> List<U> submitStage(
             Stage stage,
             TaskScheduler taskScheduler,
-            Function<Iterator<T>, U> partitionFunction,
-            Set<Integer> finishedStages) {
+            Function<Iterator<T>, U> partitionFunction) {
         for (Stage parent : stage.parents()) {
-            submitShuffleMapStage(parent, taskScheduler, finishedStages);
+            submitShuffleMapStage(parent, taskScheduler);
         }
 
         if (verbose) {
@@ -129,25 +149,26 @@ public final class DAGScheduler {
         return submitMissingTasks(stage, taskScheduler, partitionFunction);
     }
 
-    private void submitShuffleMapStage(
-            Stage stage,
-            TaskScheduler taskScheduler,
-            Set<Integer> finishedStages) {
-        if (!finishedStages.add(stage.id())) {
+    private void submitShuffleMapStage(Stage stage, TaskScheduler taskScheduler) {
+        if (completedStages.contains(stage.id())) {
+            if (verbose) {
+                System.out.println("跳过 " + stage + "（中间文件已在磁盘上）");
+            }
             return;
-        }
-
-        for (Stage parent : stage.parents()) {
-            submitShuffleMapStage(parent, taskScheduler, finishedStages);
         }
         if (!stage.shuffleMap()) {
             throw new IllegalArgumentException("stage must be a ShuffleMapStage");
+        }
+
+        for (Stage parent : stage.parents()) {
+            submitShuffleMapStage(parent, taskScheduler);
         }
 
         if (verbose) {
             System.out.println("提交 " + stage);
         }
         submitMissingTasks(stage, taskScheduler);
+        completedStages.add(stage.id());
         if (verbose) {
             System.out.println("  shuffle map 输出已写入磁盘");
         }
