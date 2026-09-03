@@ -24,8 +24,16 @@ import java.util.concurrent.ConcurrentHashMap;
  *
  * <p><b>偏移量持久化</b>：通过 {@link MetadataLog}（{@link LocalFileMetadataLog}）
  * 在每个微批处理前将可用偏移量写入 WAL（write-ahead log），对应 Spark 的
- * {@code offsetLog}（{@code HDFSMetadataLog[CompositeOffset]}）。重启时从 WAL
- * 恢复 {@code availableOffsets}（最新批次）和 {@code committedOffsets}（上一批次）。
+ * {@code offsetLog}（{@code HDFSMetadataLog[CompositeOffset]}）。条目在处理之前写入，
+ * 所以第 N 条的存在只说明批次 N 开始过——重启恢复时最新一个批次一律按
+ * 未完成处理、重做一遍（至少一次语义）。
+ *
+ * <p><b>重启恢复</b>：显式指定 {@code checkpointLocation} 时，构造时通过
+ * {@link #populateStartOffsets()} 从 WAL 恢复进度，
+ * 对应 Spark 的 {@code populateStartOffsets()}：取 offsetLog 最新一条（第 N 条），
+ * {@code currentBatchId = N}、{@code availableOffsets} 取第 N 条、
+ * {@code committedOffsets} 取第 N-1 条——批次 N 被当作未完成，下一个微批重做它。
+ * WAL 为空则视为首次运行，从批次 0 开始。
  *
  * <p><b>Source commit 时机</b>：不在当前批次处理完后立即 commit，而是在
  * <b>下一批次写入 WAL 后</b>才对上一批次调用 {@code source.commit(prevOffset)}。
@@ -69,7 +77,8 @@ public class StreamExecution {
      * 偏移量 WAL，持久化每个微批的可用偏移量。
      * <p>
      * 对应 Spark {@code offsetLog = new HDFSMetadataLog[CompositeOffset](sparkSession, checkpointFile("offsets"))}。
-     * 第 N 条记录表示"正在处理"的偏移量，第 N-1 条表示"已持久化到 Sink"的偏移量。
+     * 条目在处理之前写入：第 N 条表示批次 N 正在处理的偏移量，
+     * 第 N-1 条表示已提交到 Sink 的偏移量。
      */
     private final MetadataLog<OffsetSeq> offsetLog;
 
@@ -88,8 +97,14 @@ public class StreamExecution {
      */
     private final Map<Source, Offset> availableOffsets = new ConcurrentHashMap<>();
 
-    /** 当前批次 ID */
+    /**
+     * 当前批次 ID
+     */
     private long currentBatchId = 0;
+
+    /** 实例序号发生器：默认检查点目录按它命名，保证同一进程内各引擎互不冲突。 */
+    private static final java.util.concurrent.atomic.AtomicLong INSTANCE_SEQ =
+            new java.util.concurrent.atomic.AtomicLong();
 
     /** 是否已停止 */
     private volatile boolean stopped = false;
@@ -111,20 +126,34 @@ public class StreamExecution {
      *
      * @param queryName 查询名；非 null 时，每次 advance() 后将 Sink 当前数据
      *                  注册为同名临时视图，可通过 {@code sql.table(queryName)} 读取结果
+     * @param checkpointLocation 状态检查点目录；null 时按实例自动生成（每次运行不同，
+     *                           不支持重启恢复）。指定同一路径重启后，
+     *                           {@link #populateStartOffsets()} 会从 WAL 恢复进度。
+     *                           对应 Spark {@code extraOptions.get("checkpointLocation")}
      */
     public StreamExecution(SQLContext sqlContext, LogicalPlan logicalPlan,
-                           Sink sink, OutputMode outputMode, String queryName) {
+                           Sink sink, OutputMode outputMode, String queryName,
+                           String checkpointLocation) {
         this.sqlContext = Objects.requireNonNull(sqlContext, "sqlContext");
         this.logicalPlan = Objects.requireNonNull(logicalPlan, "logicalPlan");
         this.sink = Objects.requireNonNull(sink, "sink");
         this.outputMode = Objects.requireNonNull(outputMode, "outputMode");
         this.queryName = queryName;
-        this.checkpointLocation = "mini-spark-state-" + System.identityHashCode(this);
+        this.checkpointLocation = checkpointLocation != null
+                ? checkpointLocation
+                : "mini-spark-state-" + INSTANCE_SEQ.incrementAndGet();
 
         // 初始化偏移量 WAL（对应 Spark offsetLog）
         Path offsetLogPath = Path.of(System.getProperty("java.io.tmpdir"),
-                checkpointLocation, "offsets");
+                this.checkpointLocation, "offsets");
         this.offsetLog = new LocalFileMetadataLog<>(offsetLogPath);
+
+        // 从 WAL 恢复进度（对应 Spark populateStartOffsets）。
+        // 仅在显式指定检查点目录时恢复：默认目录按实例生成、不保证跨进程稳定，
+        // 读它没有意义。
+        if (checkpointLocation != null) {
+            populateStartOffsets();
+        }
 
         String threadName = "stream-execution-"
                 + (queryName != null ? queryName : Integer.toHexString(System.identityHashCode(this)));
@@ -136,15 +165,60 @@ public class StreamExecution {
      * 使用指定输出模式构造流式执行引擎（不注册查询名视图）。
      */
     public StreamExecution(SQLContext sqlContext, LogicalPlan logicalPlan,
+                           Sink sink, OutputMode outputMode, String queryName) {
+        this(sqlContext, logicalPlan, sink, outputMode, queryName, null);
+    }
+
+    /**
+     * 使用指定输出模式构造流式执行引擎（不注册查询名视图）。
+     */
+    public StreamExecution(SQLContext sqlContext, LogicalPlan logicalPlan,
                            Sink sink, OutputMode outputMode) {
-        this(sqlContext, logicalPlan, sink, outputMode, null);
+        this(sqlContext, logicalPlan, sink, outputMode, null, null);
     }
 
     /**
      * 默认使用 Append 模式（向后兼容）。
      */
     public StreamExecution(SQLContext sqlContext, LogicalPlan logicalPlan, Sink sink) {
-        this(sqlContext, logicalPlan, sink, OutputMode.Append, null);
+        this(sqlContext, logicalPlan, sink, OutputMode.Append, null, null);
+    }
+
+    /**
+     * 从 WAL 恢复进度：最新一条（第 N 条）对应批次 N，按未完成处理。
+     * <p>
+     * 对应 Spark {@code StreamExecution.populateStartOffsets()}：
+     * <pre>
+     *   offsetLog.getLatest() match {
+     *     case Some((batchId, nextOffsets)) =&gt;
+     *       currentBatchId = batchId
+     *       availableOffsets = nextOffsets.toStreamProgress(sources)
+     *       offsetLog.get(batchId - 1).foreach { lastOffsets =&gt;
+     *         committedOffsets = lastOffsets.toStreamProgress(sources) }
+     *     case None =&gt; // 首次运行，从批次 0 开始
+     *   }
+     * </pre>
+     * 恢复后 {@code availableOffsets != committedOffsets}，
+     * 下一个 {@link #advanceInternal()} 会重做批次 N——即使它重启前其实已写进
+     * Sink（至少一次语义）。
+     */
+    private void populateStartOffsets() {
+        Optional<Map.Entry<Long, OffsetSeq>> latest = offsetLog.getLatest();
+        if (latest.isEmpty()) {
+            return;  // 首次运行：currentBatchId 保持 0
+        }
+
+        long batchId = latest.get().getKey();
+        List<Source> sources = collectSources(logicalPlan);
+        currentBatchId = batchId;
+        batchesExecuted = (int) batchId;
+        availableOffsets.putAll(latest.get().getValue().toStreamProgress(sources));
+
+        if (batchId > 0) {
+            Optional<OffsetSeq> prevOffsets = offsetLog.get(batchId - 1);
+            prevOffsets.ifPresent(prev ->
+                    committedOffsets.putAll(prev.toStreamProgress(sources)));
+        }
     }
 
     /**
@@ -441,8 +515,11 @@ public class StreamExecution {
                 newOffsets.put(source, batch.end());
                 return new ReplacementResult(batch.data().logicalPlan(), newOffsets, true);
             }
-            // 没有新数据，保留原 StreamingRelation 节点
-            return new ReplacementResult(plan, newOffsets, false);
+            // 没有新数据：替换为空数据节点（对应 Spark 的 LocalRelation 兜底），
+            // 保证替换后计划里不再有 StreamingRelation，物理计划器无需识别它
+            LogicalPlan emptyPlan = sqlContext.createDataFrame(
+                    "stream_empty", List.of(), sr.schema(), 1).logicalPlan();
+            return new ReplacementResult(emptyPlan, newOffsets, false);
         }
 
         List<LogicalPlan> children = plan.children();
@@ -486,6 +563,11 @@ public class StreamExecution {
 
     public int batchesExecuted() {
         return batchesExecuted;
+    }
+
+    /** 当前批次号；重启恢复后从 WAL 恢复（见 {@link #populateStartOffsets()}）。 */
+    public long currentBatchId() {
+        return currentBatchId;
     }
 
     public boolean isStopped() {

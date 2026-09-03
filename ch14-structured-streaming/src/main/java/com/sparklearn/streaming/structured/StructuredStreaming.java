@@ -35,11 +35,24 @@ public class StructuredStreaming {
      */
     public StreamExecution startQuery(DataFrame resultDataFrame, Sink sink,
                                        OutputMode outputMode, String queryName) {
+        return startQuery(resultDataFrame, sink, outputMode, queryName, null);
+    }
+
+    /**
+     * 启动一个流式查询，指定检查点目录（支持重启恢复）。
+     * <p>
+     * 对应 Spark {@code DataStreamWriter.start()} 中
+     * {@code extraOptions.get("checkpointLocation")} 传入 StreamExecution 的 checkpointRoot。
+     */
+    public StreamExecution startQuery(DataFrame resultDataFrame, Sink sink,
+                                       OutputMode outputMode, String queryName,
+                                       String checkpointLocation) {
         Objects.requireNonNull(resultDataFrame, "resultDataFrame");
         Objects.requireNonNull(sink, "sink");
         Objects.requireNonNull(outputMode, "outputMode");
         StreamExecution execution = new StreamExecution(
-                sqlContext, resultDataFrame.logicalPlan(), sink, outputMode, queryName);
+                sqlContext, resultDataFrame.logicalPlan(), sink, outputMode,
+                queryName, checkpointLocation);
         execution.start();
         return execution;
     }
@@ -48,14 +61,14 @@ public class StructuredStreaming {
      * 启动一个流式查询（不注册查询名视图）。
      */
     public StreamExecution startQuery(DataFrame resultDataFrame, Sink sink, OutputMode outputMode) {
-        return startQuery(resultDataFrame, sink, outputMode, null);
+        return startQuery(resultDataFrame, sink, outputMode, null, null);
     }
 
     /**
      * 启动一个流式查询（默认 Append 模式）。
      */
     public StreamExecution startQuery(DataFrame resultDataFrame, Sink sink) {
-        return startQuery(resultDataFrame, sink, OutputMode.Append, null);
+        return startQuery(resultDataFrame, sink, OutputMode.Append, null, null);
     }
 
     public SQLContext sqlContext() {

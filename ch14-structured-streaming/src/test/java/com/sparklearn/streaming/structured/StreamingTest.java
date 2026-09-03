@@ -9,7 +9,9 @@ import com.sparklearn.sql.DataType;
 import com.sparklearn.streaming.structured.state.StateStoreManager;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -241,6 +243,95 @@ class StreamingTest {
         assertEquals(1, sink.batchCount());
         assertEquals(0, ((LongOffset) sink.currentOffset().orElseThrow()).offset());
         assertEquals(List.of(), sink.allData());
+    }
+
+    // ---------- 重启恢复（WAL） ----------
+
+    @Test
+    void testRestartRedoesLatestBatchAfterCleanStop(@TempDir Path checkpointDir) {
+        MemoryStream source = new MemoryStream(sqlContext, wordSchema);
+        var resultDF = source.toDF().groupBy("word").count();
+        String ckpt = checkpointDir.toString();
+
+        MemorySink sink1 = new MemorySink();
+        var e1 = new StreamExecution(sqlContext, resultDF.logicalPlan(), sink1,
+                OutputMode.Append, null, ckpt);
+
+        source.addData(List.of(Row.of("word", "hello"), Row.of("word", "hello")));
+        assertTrue(e1.advance());
+        source.addData(List.of(Row.of("word", "world")));
+        assertTrue(e1.advance());
+        assertEquals(2, e1.batchesExecuted());
+
+        // 重启：同一检查点目录、同一 Source、新 Sink
+        MemorySink sink2 = new MemorySink();
+        var e2 = new StreamExecution(sqlContext, resultDF.logicalPlan(), sink2,
+                OutputMode.Append, null, ckpt);
+
+        // 最新 WAL 条目是批次 1 → 重启后把批次 1 当作未完成，从它重做（至少一次语义）
+        assertEquals(1, e2.currentBatchId());
+        assertTrue(e2.advance());
+
+        // 重做写入的是批次 1 的数据（world），批次 0 不会被重放
+        Map<String, Long> redone = sink2.allData().stream()
+                .collect(Collectors.toMap(
+                        row -> (String) row.get("word"),
+                        row -> (Long) row.get("count")));
+        assertEquals(Map.of("world", 1L), redone);
+
+        // 重做完成后从批次 2 正常继续
+        source.addData(List.of(Row.of("word", "spark")));
+        assertTrue(e2.advance());
+        assertEquals(3, e2.currentBatchId());
+        Map<String, Long> total = sink2.allData().stream()
+                .collect(Collectors.toMap(
+                        row -> (String) row.get("word"),
+                        row -> (Long) row.get("count")));
+        assertEquals(Map.of("world", 1L, "spark", 1L), total);
+    }
+
+    @Test
+    void testRestartRedoesUncommittedBatchAfterSinkFailure(@TempDir Path checkpointDir) {
+        MemoryStream source = new MemoryStream(sqlContext, wordSchema);
+        var resultDF = source.toDF().groupBy("word").count();
+        String ckpt = checkpointDir.toString();
+
+        // 第一段运行：批次 0 正常写入，批次 1 写 Sink 时失败（WAL 已写、未提交）
+        int[] sinkCalls = {0};
+        Sink failingSink = new Sink() {
+            @Override
+            public void addBatch(Batch batch) {
+                if (++sinkCalls[0] > 1) {
+                    throw new RuntimeException("sink write failed");
+                }
+            }
+
+            @Override
+            public Optional<Offset> currentOffset() {
+                return Optional.empty();
+            }
+        };
+        var e1 = new StreamExecution(sqlContext, resultDF.logicalPlan(), failingSink,
+                OutputMode.Append, null, ckpt);
+
+        source.addData(List.of(Row.of("word", "hello"), Row.of("word", "hello")));
+        assertTrue(e1.advance());
+
+        source.addData(List.of(Row.of("word", "world")));
+        assertThrows(RuntimeException.class, e1::advance);
+
+        // 重启：批次 1 只写过 WAL、未写进 Sink → 从批次 1 重做，数据不丢
+        MemorySink sink2 = new MemorySink();
+        var e2 = new StreamExecution(sqlContext, resultDF.logicalPlan(), sink2,
+                OutputMode.Append, null, ckpt);
+        assertEquals(1, e2.currentBatchId());
+        assertTrue(e2.advance());
+
+        Map<String, Long> counts = sink2.allData().stream()
+                .collect(Collectors.toMap(
+                        row -> (String) row.get("word"),
+                        row -> (Long) row.get("count")));
+        assertEquals(Map.of("world", 1L), counts);
     }
 
     @Test

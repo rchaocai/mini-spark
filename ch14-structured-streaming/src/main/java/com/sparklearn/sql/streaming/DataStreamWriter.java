@@ -105,7 +105,13 @@ public final class DataStreamWriter {
         return this;
     }
 
-    /** 添加输出选项（mini-spark 教学版暂未使用，保留以对齐 API）。 */
+    /**
+     * 添加输出选项。当前支持的选项：
+     * <ul>
+     *   <li>{@code checkpointLocation}：状态与偏移量 WAL 的检查点目录，
+     *       指定同一路径重启后可从 WAL 恢复进度（对应 Spark 同名选项）</li>
+     * </ul>
+     */
     public DataStreamWriter option(String key, String value) {
         extraOptions.put(key, value);
         return this;
@@ -155,8 +161,9 @@ public final class DataStreamWriter {
         }
 
         String queryName = extraOptions.get("queryName");
+        String checkpointLocation = extraOptions.get("checkpointLocation");
         StructuredStreaming ss = new StructuredStreaming(sqlContext);
-        StreamExecution execution = ss.startQuery(df, sink, outputMode, queryName);
+        StreamExecution execution = ss.startQuery(df, sink, outputMode, queryName, checkpointLocation);
 
         return new MemorySinkBackedQueryImpl(execution, sink);
     }
